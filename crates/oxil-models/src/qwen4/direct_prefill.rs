@@ -279,7 +279,7 @@ impl Qwen4MoeModel {
             hidden_raw,
             &eff_opts,
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
         drop(ple_holder);
         self.commit_direct_prefill_metadata(cache, tokens, &prep.quest_written);
         Ok(Some((hidden_t, logits_t, taps_t, prep.gdn_s_starts)))

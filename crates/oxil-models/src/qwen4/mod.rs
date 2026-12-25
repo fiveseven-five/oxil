@@ -54,6 +54,7 @@ mod spec_tree;
 mod spec_tree_builder;
 mod spec_tree_stochastic;
 mod spec_verify;
+mod tap_quarantine;
 mod vision;
 mod vision_mode;
 mod warmup;

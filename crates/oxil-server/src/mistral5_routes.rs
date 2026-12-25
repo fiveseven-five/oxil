@@ -282,7 +282,7 @@ pub(crate) async fn prepare_m5_prompt(
                     oxil_models::ModelError::InvalidShape(msg) => {
                         ApiError(oxil_engine::EngineError::InvalidRequest(msg))
                     }
-                    other => ApiError(oxil_engine::EngineError::Model(other)),
+                    other => ApiError(oxil_engine::EngineError::from(other)),
                 })?;
 
         let total_elems: usize = encoded.iter().map(|e| e.embeds_bf16.len()).sum();
@@ -655,7 +655,7 @@ pub(crate) async fn m5_chat_handler(
                 break;
             }
             M5StreamEvent::Error(err) => {
-                return Err(ApiError(oxil_engine::EngineError::Model(err)));
+                return Err(ApiError(oxil_engine::EngineError::from(err)));
             }
         }
     }

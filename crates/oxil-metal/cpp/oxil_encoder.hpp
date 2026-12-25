@@ -106,6 +106,9 @@ class OxilCommandStream {
 
  private:
   void ensure_m4_resources();
+  // Moves every Metal 4 handle owned by this stream into `OxilContext`'s process-lifetime
+  // quarantine vector (never released, never reset) and clears the stream's members.
+  void retire_m4_resources();
 
   bool use_m4_ = false;
   bool attach_weights_ = true;
@@ -155,6 +158,8 @@ class OxilTransientResidency {
   void clear_step() {
 #if OXIL_HAS_METAL32_SDK
     if (@available(macOS 15.0, *)) {
+      // Quarantine law: leave transient allocations quarantined while Metal 4 is poisoned.
+      if (OxilContext::instance().m4_poisoned()) return;
       if (step_res_ && !step_sig_.empty()) { [step_res_ removeAllAllocations]; [step_res_ commit]; }
       step_sig_.clear();
     }
@@ -191,6 +196,8 @@ class OxilBatchResidency {
   void clear_step() {
 #if OXIL_HAS_METAL32_SDK
     if (@available(macOS 15.0, *)) {
+      // Quarantine law: leave transient allocations quarantined while Metal 4 is poisoned.
+      if (OxilContext::instance().m4_poisoned()) return;
       if (step_res_ && !step_sig_.empty()) { [step_res_ removeAllAllocations]; [step_res_ commit]; }
       step_sig_.clear();
     }

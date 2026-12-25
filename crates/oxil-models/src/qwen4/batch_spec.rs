@@ -268,7 +268,7 @@ impl Qwen4MoeModel {
             mask_words_per_row,
             prefer_metal4_queue(),
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
         drop(ple_holder);
         for (i, cache) in caches.iter_mut().enumerate() {
             self.commit_direct_metadata(cache, &[tokens[i]], &[0]);
@@ -389,7 +389,7 @@ impl Qwen4MoeModel {
             mask_words_per_row,
             prefer_metal4_queue(),
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
         drop(ple_holder);
 
         for (i, cache) in cache_refs.iter_mut().enumerate() {
@@ -464,7 +464,7 @@ impl Qwen4MoeModel {
             prefer_metal4_queue(),
             sync_wait,
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
 
         for (i, cache) in caches.iter_mut().enumerate() {
             if !state.lane_in_place[i] {
@@ -665,7 +665,7 @@ impl DFlash2DraftModel {
             plan.vocab_size,
             prefer_metal4_queue(),
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
 
         let mut out = Vec::with_capacity(b);
         for (i, ln) in lanes.iter().enumerate() {

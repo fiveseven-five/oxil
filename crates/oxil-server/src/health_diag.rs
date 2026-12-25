@@ -365,7 +365,8 @@ pub fn m5_health_payload(
     pool: &oxil_models::M5PoolStats,
     batch: &crate::mistral5_batch::M5BatchStats,
 ) -> serde_json::Value {
-    let backend = if model.used_metal4() {
+    let poisoned = oxil_backend::oxil_metal::m4_poisoned();
+    let backend = if model.used_metal4() && !poisoned {
         if oxil_metal::probe_caps().has_metal4_nax {
             "direct-metal4-nax"
         } else {
@@ -401,8 +402,10 @@ pub fn m5_health_payload(
             }
         }
     };
-    let fb = if model.used_metal4() {
+    let fb = if model.used_metal4() && !poisoned {
         "none"
+    } else if poisoned {
+        "metal4_poisoned"
     } else {
         "metal3_active"
     };
@@ -563,14 +566,22 @@ pub fn univ_health_payload(
     pool: oxil_models::UnivPoolStats,
     batch: crate::univ_batch::UnivBatchStats,
 ) -> serde_json::Value {
+    let (decode_backend, fb) = if oxil_backend::oxil_metal::m4_poisoned() {
+        ("direct-metal3", "metal4_poisoned")
+    } else {
+        (
+            state.decode_backend.as_str(),
+            state.metal4_fallback_reason.as_str(),
+        )
+    };
     let mut body = serde_json::json!({
         "status": if matches!(pressure_label, "critical" | "hard") { "degraded" } else { "ok" },
         "version": env!("CARGO_PKG_VERSION"),
         "loaded_model": state.model_id,
         "architecture": state.architecture,
         "model_format": state.sessions.model_format(),
-        "decode_backend": state.decode_backend,
-        "nax_active": state.decode_backend.contains("nax"),
+        "decode_backend": decode_backend,
+        "nax_active": decode_backend.contains("nax"),
         "kv_mode": state.kv_mode,
         "dflash_loaded": state.dflash_loaded,
         "mtp_loaded": false,
@@ -587,7 +598,7 @@ pub fn univ_health_payload(
         "active_requests": batch.active_requests,
         "queued_requests": batch.queued_requests,
         "memory_pressure": pressure_label,
-        "diag": snapshot(&state.decode_backend, &state.metal4_fallback_reason, Some(state.min_nocopy_align)),
+        "diag": snapshot(decode_backend, fb, Some(state.min_nocopy_align)),
     });
     if let Some(obj) = body.as_object_mut() {
         obj.extend(gpu_queue_fields());

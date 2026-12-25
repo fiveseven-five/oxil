@@ -476,7 +476,7 @@ pub(crate) async fn m5_anthropic_messages_handler(
                 );
             }
             Err(err) => {
-                let _ = tx_err.send(GenerationEvent::Error(EngineError::Model(err)));
+                let _ = tx_err.send(GenerationEvent::Error(EngineError::from(err)));
             }
         }
     });

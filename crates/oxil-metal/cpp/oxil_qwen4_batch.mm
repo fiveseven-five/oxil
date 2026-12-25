@@ -58,6 +58,9 @@ struct Q4BatchSampleArgs {
 
 void oxil_metal_qwen4_clear_batch_residency() {
   @autoreleasepool {
+    // Quarantine law: while Metal 4 is poisoned leave every residency set and pending commit
+    // untouched (no wait_commit re-entry, no removeAllAllocations on dead-submission buffers).
+    if (OxilContext::instance().m4_poisoned()) return;
     auto& rt = qwen4_runtime();
     std::lock_guard<std::mutex> lock(rt.mu);
     rt.wait_commit();
@@ -69,6 +72,7 @@ void oxil_metal_qwen4_clear_batch_residency() {
 
 void oxil_metal_qwen4_clear_transient_residency() {
   @autoreleasepool {
+    if (OxilContext::instance().m4_poisoned()) return;
     auto& rt = qwen4_runtime();
     std::lock_guard<std::mutex> lock(rt.mu);
     rt.wait_commit();
@@ -80,6 +84,7 @@ void oxil_metal_qwen4_clear_transient_residency() {
 
 void oxil_metal_qwen4_clear_all_residency() {
   @autoreleasepool {
+    if (OxilContext::instance().m4_poisoned()) return;
     auto& rt = qwen4_runtime();
     std::lock_guard<std::mutex> lock(rt.mu);
     rt.wait_commit();

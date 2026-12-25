@@ -99,6 +99,24 @@ mod tests {
     }
 
     #[test]
+    fn gpu_stall_maps_to_503_with_gpu_stall_code() {
+        let resp = ApiError(EngineError::for_co_tenant(
+            oxil_models::ModelError::GpuStall { secs: 30 },
+        ))
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let direct = ApiError(EngineError::GpuStall { secs: 30 }).into_response();
+        assert_eq!(direct.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Co-tenant mapping keeps the stall typed through `ModelError::Backend`.
+        let from_backend = EngineError::from(oxil_models::ModelError::Backend(
+            oxil_backend::BackendError::GpuStall { secs: 30 },
+        ));
+        assert!(matches!(from_backend, EngineError::GpuStall { secs: 30 }));
+    }
+
+    #[test]
     fn multimodal_openai_and_anthropic_requests_parse_cleanly() -> Result<(), serde_json::Error> {
         let oa_json = r#"{
             "model": "qwen4",

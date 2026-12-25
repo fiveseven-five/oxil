@@ -309,7 +309,7 @@ pub(crate) async fn enrich_messages_async(
             oxil_models::ModelError::InvalidShape(msg) => {
                 ApiError(EngineError::InvalidRequest(msg))
             }
-            other => ApiError(EngineError::Model(other)),
+            other => ApiError(EngineError::from(other)),
         })
 }
 
