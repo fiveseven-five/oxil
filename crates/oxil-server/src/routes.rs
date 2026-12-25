@@ -264,6 +264,12 @@ impl IntoResponse for ApiError {
                 "internal_error",
                 None,
             ),
+            EngineError::GpuStall { .. } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "api_error",
+                "gpu_stall",
+                None,
+            ),
         };
 
         let body = serde_json::json!({
@@ -355,6 +361,14 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         ),
     };
 
+    // Fail-fast demotion: while the process is poisoned by a confirmed GPU-wait timeout every
+    // new stream constructs on `queue_m3_`, so `/health` reports `direct-metal3`.
+    let decode_backend = if oxil_metal::m4_poisoned() {
+        decode_backend.map(|_| "direct-metal3".to_owned())
+    } else {
+        decode_backend
+    };
+
     let diag = Some(health_diag::snapshot(
         qwen4_prefill_backend_label(decode_backend.as_deref()),
         qwen4_m4_fallback_reason(decode_backend.as_deref()),
@@ -424,6 +438,8 @@ fn qwen4_prefill_backend_label(decode_backend: Option<&str>) -> &'static str {
 fn qwen4_m4_fallback_reason(decode_backend: Option<&str>) -> &'static str {
     if decode_backend.is_some_and(|b| b.contains("metal4")) {
         "none"
+    } else if oxil_metal::m4_poisoned() {
+        "metal4_poisoned"
     } else if oxil_backend::oxil_metal::perf_diag_snapshot().residency_capped {
         "working_set_cap"
     } else if !oxil_backend::oxil_metal::probe_caps().has_metal4_queue {

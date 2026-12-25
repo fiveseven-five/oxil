@@ -132,6 +132,12 @@ OxilArena& Qwen4Runtime::ensure_arena(std::uint64_t private_need, std::uint64_t 
       batch_res.clear();
       pinned_scratch_bufs[0] = 0ULL;
       pinned_scratch_bufs[1] = 0ULL;
+      if (OxilContext::instance().m4_poisoned()) {
+        // Quarantine law: the dead submission may still reference the old arena's buffers, so keep
+        // the whole arena alive for the process lifetime instead of releasing it.
+        std::shared_ptr<OxilArena> old_arena(std::move(arena));
+        OxilContext::instance().retire_owned(old_arena);
+      }
     }
     arena = std::make_unique<OxilArena>(OxilContext::instance().device(), alloc_p, alloc_s);
   }
@@ -141,8 +147,8 @@ OxilArena& Qwen4Runtime::ensure_arena(std::uint64_t private_need, std::uint64_t 
 
 OxilCommandStream& Qwen4Runtime::ensure_kick(bool prefer_metal4) {
   auto& ctx = OxilContext::instance();
-  if (prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set
-      && !ctx.weight_residency_capped()) {
+  if (prefer_metal4 && !ctx.m4_poisoned() && ctx.caps().has_metal4_queue &&
+      ctx.caps().has_residency_set && !ctx.weight_residency_capped()) {
     if (!kick_m4) kick_m4 = std::make_unique<OxilCommandStream>(true);
     return *kick_m4;
   }
@@ -152,8 +158,8 @@ OxilCommandStream& Qwen4Runtime::ensure_kick(bool prefer_metal4) {
 
 OxilCommandStream& Qwen4Runtime::ensure_body(bool prefer_metal4) {
   auto& ctx = OxilContext::instance();
-  if (prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set
-      && !ctx.weight_residency_capped()) {
+  if (prefer_metal4 && !ctx.m4_poisoned() && ctx.caps().has_metal4_queue &&
+      ctx.caps().has_residency_set && !ctx.weight_residency_capped()) {
     if (!body_m4) body_m4 = std::make_unique<OxilCommandStream>(true);
     return *body_m4;
   }
@@ -177,10 +183,14 @@ OxilCommandStream& Qwen4Runtime::ensure_taps_m4() {
 }
 
 void Qwen4Runtime::wait_commit() {
-  if (taps_m4) taps_m4->wait_and_check_committed();
+  // Lifetime law: after an abandonment/timeout the poisoned Metal 4 streams are never waited again
+  // and transient allocations stay quarantined; the Metal 3 `commit_m3` drain still runs so
+  // demoted work completes normally.
+  const bool poisoned = OxilContext::instance().m4_poisoned();
+  if (taps_m4 && !poisoned) taps_m4->wait_and_check_committed();
   if (commit_m3) commit_m3->wait_and_check_committed();
-  if (commit_m4) commit_m4->wait_and_check_committed();
-  transient_res.clear_step();
+  if (commit_m4 && !poisoned) commit_m4->wait_and_check_committed();
+  if (!poisoned) transient_res.clear_step();
 }
 
 void oxil_metal_qwen4_sync() {
@@ -386,8 +396,8 @@ Qwen4CommitOut oxil_metal_qwen4_commit_step(
     const bool do_hidden_gather = (hidden_out_buf != 0ULL);
 
     const auto& ctx = OxilContext::instance();
-    const bool use_m4 = prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set
-        && !ctx.weight_residency_capped();
+    const bool use_m4 = prefer_metal4 && !ctx.m4_poisoned() && ctx.caps().has_metal4_queue &&
+        ctx.caps().has_residency_set && !ctx.weight_residency_capped();
     const bool async_commit = !sync_wait;
     OxilCommandStream& stream = async_commit
         ? (use_m4 ? rt.ensure_commit_m4() : rt.ensure_commit_m3())

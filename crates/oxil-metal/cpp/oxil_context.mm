@@ -1,6 +1,7 @@
 #import "oxil_context.hpp"
 #import "oxil_memory_policy.hpp"
 #import "oxil_nax_reg.hpp"
+#include "oxil_gpu_telemetry.hpp"
 #import "shaders/qgemm_m4_nax.hpp"
 
 #include <IOKit/IOKitLib.h>
@@ -571,6 +572,9 @@ void OxilContext::commit_weight_residency() {
 void OxilContext::clear_weight_residency() {
 #if OXIL_HAS_METAL32_SDK
   if (!caps_.has_residency_set) return;
+  // Quarantine law: weight residency sets were attached to the dead submission's CB; never
+  // rebuild them while poisoned.
+  if (m4_poisoned()) return;
   if (@available(macOS 15.0, *)) {
     std::lock_guard<std::mutex> lk(res_mu_);
     weight_detached_ready_.store(false, std::memory_order_release);
@@ -684,6 +688,47 @@ void OxilContext::attach_weight_residency_cb_m4(id<MTL4CommandBuffer> cb) {
   }
 }
 #endif
+
+void OxilContext::note_m4_poisoned() noexcept {
+  m4_poisoned_.store(true, std::memory_order_release);
+  gpu_queue_note_poisoned();
+}
+
+void OxilContext::reset_m4_poison_for_test() noexcept {
+  m4_poisoned_.store(false, std::memory_order_release);
+  std::lock_guard<std::mutex> lk(stall_mu_);
+  stall_event_ = nil;
+  stall_target_ = 0;
+}
+
+void OxilContext::note_m4_stall(id<MTLSharedEvent> ev, std::uint64_t target) noexcept {
+  {
+    std::lock_guard<std::mutex> lk(stall_mu_);
+    if (!stall_event_) {
+      stall_event_ = ev;
+      stall_target_ = target;
+    }
+  }
+  m4_poisoned_.store(true, std::memory_order_release);
+  gpu_queue_note_poisoned();
+}
+
+bool OxilContext::m4_stall_event_signaled() const noexcept {
+  std::lock_guard<std::mutex> lk(stall_mu_);
+  if (!stall_event_) return true;
+  return stall_event_.signaledValue >= stall_target_;
+}
+
+void OxilContext::retire_m4_resources(RetiredM4Submission&& retired) {
+  std::lock_guard<std::mutex> lk(quarantine_mu_);
+  retired_m4_.push_back(std::move(retired));
+}
+
+void OxilContext::retire_owned(std::shared_ptr<void> obj) {
+  if (!obj) return;
+  std::lock_guard<std::mutex> lk(quarantine_mu_);
+  retired_owned_.push_back(std::move(obj));
+}
 
 std::uint64_t oxil_metal_free_ram_headroom_bytes() {
   return OxilContext::free_ram_headroom_bytes();

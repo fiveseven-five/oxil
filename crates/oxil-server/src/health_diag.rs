@@ -185,7 +185,8 @@ pub fn m5_health_payload(
     pool: &oxil_models::M5PoolStats,
     batch: &crate::mistral5_batch::M5BatchStats,
 ) -> serde_json::Value {
-    let backend = if model.used_metal4() {
+    let poisoned = oxil_backend::oxil_metal::m4_poisoned();
+    let backend = if model.used_metal4() && !poisoned {
         "direct-metal4"
     } else {
         "direct-metal3"
@@ -199,8 +200,10 @@ pub fn m5_health_payload(
         oxil_models::Mistral5KvMode::Fp8 => "fp8",
         oxil_models::Mistral5KvMode::Tq4 => "tq4",
     };
-    let fb = if model.used_metal4() {
+    let fb = if model.used_metal4() && !poisoned {
         "none"
+    } else if poisoned {
+        "metal4_poisoned"
     } else {
         "metal3_active"
     };

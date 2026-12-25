@@ -161,7 +161,7 @@ impl Qwen4MoeModel {
             compute_argmax,
             prefer_metal4_queue(),
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
         let t4 = prof.then(std::time::Instant::now);
         drop(ple_holder);
 
@@ -248,7 +248,7 @@ impl Qwen4MoeModel {
         plan: &Qwen4PlanDesc,
         caches: &mut [&mut Qwen4Cache],
     ) -> Result<Option<Vec<Qwen4LayerCacheDesc>>, ModelError> {
-        oxil_metal::qwen4_sync().map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        oxil_metal::qwen4_sync().map_err(ModelError::from)?;
         let act_f16 = plan.act_is_f16;
         let act_dt = u32::from(act_f16);
         for cache in caches.iter() {

@@ -446,10 +446,19 @@ void oxil_metal_pin_weight(std::uint64_t mtl_buf) {
 }
 void oxil_metal_commit_weights() { @autoreleasepool { OxilContext::instance().commit_weight_residency(); } }
 void oxil_metal_clear_transient_residency() {
-  @autoreleasepool { oxil_metal_dflash_clear_residency_and_run(oxil_metal_qwen4_clear_transient_residency, false); }
+  @autoreleasepool {
+    // Quarantine law: after a confirmed GPU wait timeout, skip the wait_commit drain and leave
+    // every transient residency allocation quarantined (no removeAllAllocations on the dead
+    // submission's buffers); new work is demoted to `queue_m3_`.
+    if (OxilContext::instance().m4_poisoned()) return;
+    oxil_metal_dflash_clear_residency_and_run(oxil_metal_qwen4_clear_transient_residency, false);
+  }
 }
 void oxil_metal_clear_weights() {
-  @autoreleasepool { oxil_metal_dflash_clear_residency_and_run(oxil_metal_qwen4_clear_all_residency, true); }
+  @autoreleasepool {
+    if (OxilContext::instance().m4_poisoned()) return;
+    oxil_metal_dflash_clear_residency_and_run(oxil_metal_qwen4_clear_all_residency, true);
+  }
 }
 std::uint64_t oxil_metal_resident_count() { return OxilContext::instance().resident_weight_count(); }
 

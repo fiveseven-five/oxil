@@ -256,9 +256,38 @@ pub enum EngineError {
 
     /// Underlying model loader error.
     #[error(transparent)]
-    Model(#[from] ModelError),
+    Model(ModelError),
 
     /// Underlying compute backend error.
     #[error(transparent)]
     Backend(#[from] BackendError),
+
+    /// A Metal 4 GPU completion wait crossed the fail-fast threshold (HTTP 503). The affected
+    /// request — and every co-tenant pinned to the same batch — is failed at the server boundary
+    /// while the stalled submission is quarantined and new work runs on Metal 3.
+    #[error("Metal 4 GPU wait timed out after {secs}s")]
+    GpuStall {
+        /// Effective wait/abandon threshold in seconds.
+        secs: u64,
+    },
+}
+
+impl EngineError {
+    /// Maps a [`ModelError`] to the engine error surfaced for an affected request. Batch
+    /// co-tenants fail together: a GPU-wait stall maps to [`EngineError::GpuStall`] (503) instead
+    /// of being collapsed into the generic `Model` / `internal_error` path.
+    #[must_use]
+    pub fn for_co_tenant(err: ModelError) -> Self {
+        match err {
+            ModelError::GpuStall { secs }
+            | ModelError::Backend(BackendError::GpuStall { secs }) => Self::GpuStall { secs },
+            other => Self::Model(other),
+        }
+    }
+}
+
+impl From<ModelError> for EngineError {
+    fn from(err: ModelError) -> Self {
+        Self::for_co_tenant(err)
+    }
 }

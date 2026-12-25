@@ -153,6 +153,11 @@ struct Cli {
     /// Maximum concurrent streams decoded in a continuous batch (auto-scaled by unified RAM if omitted).
     #[arg(long)]
     max_batch_size: Option<usize>,
+
+    /// Metal 4 GPU-wait/abandon threshold in seconds (`1..=600`; default 30, or `OXIL_M4_WAIT_TIMEOUT_SECS`).
+    /// A wait that crosses it fails the request fast (HTTP 503 `gpu_stall`) and demotes new streams to Metal 3.
+    #[arg(long)]
+    m4_wait_timeout_secs: Option<u64>,
 }
 
 fn build_server_defaults(cli: &Cli) -> ServerDefaults {
@@ -249,6 +254,12 @@ async fn run_server(cli: Cli) -> Result<(), Box<dyn Error>> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+
+    // Fail-fast config field: `--m4-wait-timeout-secs` overrides `OXIL_M4_WAIT_TIMEOUT_SECS` and the
+    // 30 s default for every engine in this process (clamped to 1..=600 by `oxil-metal`).
+    if let Some(secs) = cli.m4_wait_timeout_secs {
+        oxil_backend::oxil_metal::set_m4_wait_timeout_secs(secs);
+    }
 
     let model_root = expand_tilde(&cli.model_dir);
     let home = home_dir();

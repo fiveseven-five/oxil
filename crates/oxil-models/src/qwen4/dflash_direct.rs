@@ -34,6 +34,11 @@ pub(super) fn direct_dflash_enabled() -> bool {
 #[must_use]
 pub(super) fn prefer_metal4_queue() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
+    // Fail-fast demotion: once the process is poisoned by a confirmed GPU-wait timeout, every
+    // new stream takes the independent Metal 3 queue regardless of the cached capability probe.
+    if oxil_metal::m4_poisoned() {
+        return false;
+    }
     *ENABLED.get_or_init(|| {
         if matches!(
             std::env::var("OXIL_NO_METAL4").as_deref(),
@@ -57,6 +62,9 @@ pub(super) fn prefer_metal4_queue() -> bool {
 /// Returns the active Direct Metal queue/tier tag matching [`prefer_metal4_queue`].
 #[must_use]
 pub fn active_direct_metal_tag() -> &'static str {
+    if oxil_metal::m4_poisoned() {
+        return "direct-metal3";
+    }
     let caps = oxil_metal::probe_caps();
     if prefer_metal4_queue() {
         if caps.has_metal4_nax {
@@ -672,7 +680,7 @@ impl DFlash2DraftModel {
             ctx_stable,
             prefer_metal4_queue(),
         )
-        .map_err(|e| ModelError::InvalidShape(e.to_string()))?;
+        .map_err(ModelError::from)?;
 
         if n_ctx > 0 {
             ring.seq_pos += n_ctx;

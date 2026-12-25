@@ -216,12 +216,20 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
         2 => "warn",
         _ => "ok",
     };
+    let (decode_backend, fb) = if oxil_metal::m4_poisoned() {
+        ("direct-metal3", "metal4_poisoned")
+    } else {
+        (
+            state.decode_backend.as_str(),
+            state.metal4_fallback_reason.as_str(),
+        )
+    };
     let mut body = json!({
         "status": if vm_pressure == "critical" { "degraded" } else { "ok" },
         "version": env!("CARGO_PKG_VERSION"),
         "loaded_model": state.model_id,
         "architecture": state.architecture,
-        "decode_backend": state.decode_backend,
+        "decode_backend": decode_backend,
         "kv_mode": state.kv_mode,
         "dflash_loaded": state.dflash_loaded,
         "mtp_loaded": false,
@@ -239,8 +247,8 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
         "queued_requests": batch.queued_requests,
         "memory_pressure": vm_pressure,
         "diag": crate::health_diag::snapshot(
-            &state.decode_backend,
-            &state.metal4_fallback_reason,
+            decode_backend,
+            fb,
             Some(state.min_nocopy_align),
         ),
     });
@@ -249,7 +257,6 @@ async fn univ_health(State(state): State<Arc<UniversalAppState>>) -> Json<Value>
     }
     Json(body)
 }
-
 fn univ_model_summary(state: &UniversalAppState) -> ModelSummary {
     ModelSummary {
         id: state.model_id.clone(),
@@ -546,12 +553,13 @@ async fn univ_chat_completions(
                         break;
                     }
                     UnivBatchEvent::Error(e) => {
-                        eprintln!("[oxil-server] universal openai_sse error: {e}");
+                        let eng = EngineError::for_co_tenant(e);
+                        eprintln!("[oxil-server] universal openai_sse error: {eng}");
                         let err_json = serde_json::json!({
                             "error": {
-                                "message": e.to_string(),
+                                "message": eng.to_string(),
                                 "type": "server_error",
-                                "code": "internal_error"
+                                "code": if matches!(&eng, EngineError::GpuStall { .. }) { "gpu_stall" } else { "internal_error" }
                             }
                         });
                         let _ = sse_tx.send(Ok(Event::default().data(err_json.to_string())));
@@ -576,7 +584,7 @@ async fn univ_chat_completions(
                 break;
             }
             UnivBatchEvent::Error(e) => {
-                return Err(ApiError(EngineError::InvalidRequest(e.to_string())));
+                return Err(ApiError(EngineError::for_co_tenant(e)));
             }
         }
     }
@@ -777,9 +785,7 @@ async fn univ_anthropic_messages(
                     break;
                 }
                 UnivBatchEvent::Error(e) => {
-                    let _ = ev_tx.send(GenerationEvent::Error(EngineError::InvalidRequest(
-                        e.to_string(),
-                    )));
+                    let _ = ev_tx.send(GenerationEvent::Error(EngineError::for_co_tenant(e)));
                     break;
                 }
             }

@@ -1,6 +1,7 @@
 #import "oxil_encoder.hpp"
 #import "oxil_arena.hpp"
 #import "oxil_perf_diag.hpp"
+#include "oxil_feedback_state.hpp"
 #include "oxil_gpu_telemetry.hpp"
 #include <time.h>
 
@@ -16,21 +17,8 @@
 
 namespace oxil::metal {
 
-struct OxilCommandStream::M4FeedbackState {
-  std::mutex mu; std::string err_msg;
-  std::atomic<std::uint64_t> cb_gen{0}, fail_gen{0}, gpu_ms_gen{0};
-  std::atomic<double> gpu_ms{0.0};
-};
-
 namespace {
 constexpr std::uint64_t kUniformRingBytes = 1024ULL * 1024ULL;
-inline int m4_wait_secs() {
-  static const int secs = []() {
-    const char* s = std::getenv("OXIL_M4_WAIT_TIMEOUT_SECS");
-    return static_cast<int>(std::clamp((s && s[0]) ? std::strtol(s, nullptr, 10) : 180L, 30L, 600L));
-  }();
-  return secs;
-}
 
 bool m4_feedback_enabled() {
   const char* fb = std::getenv("OXIL_M4_FEEDBACK");
@@ -41,7 +29,10 @@ bool m4_feedback_enabled() {
 OxilCommandStream::OxilCommandStream(bool prefer_metal4, bool attach_weights)
     : attach_weights_(attach_weights) {
   auto& ctx = OxilContext::instance();
-  if (prefer_metal4 && ctx.caps().has_metal4_queue && ctx.caps().has_residency_set) {
+  // Fail-fast demotion: once the process is poisoned by a confirmed GPU-wait timeout, every new
+  // stream constructs with `prefer_metal4 = false` (the independent `queue_m3_` path).
+  if (prefer_metal4 && !ctx.m4_poisoned() && ctx.caps().has_metal4_queue &&
+      ctx.caps().has_residency_set) {
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
       use_m4_ = true;
@@ -53,11 +44,19 @@ OxilCommandStream::OxilCommandStream(bool prefer_metal4, bool attach_weights)
 
 OxilCommandStream::~OxilCommandStream() {
   abort();
+#if OXIL_HAS_METAL4_SDK
+  // A poisoned/damaged stream must never ARC-release its Metal 4 handles: the dead submission
+  // may still be walked by the driver. Hand them to the process-lifetime quarantine instead.
+  if (m4_poisoned_ || OxilContext::instance().m4_poisoned()) retire_m4_resources();
+#endif
 }
 
 void OxilCommandStream::ensure_m4_resources() {
 #if OXIL_HAS_METAL4_SDK
   if (@available(macOS 26.0, *)) {
+    // Quarantine first: any previous handles (a stalled submission) are retained for the process
+    // lifetime and their allocators are never reset or rebuilt over.
+    retire_m4_resources();
     auto& ctx = OxilContext::instance();
     id<MTLDevice> dev = ctx.device();
     for (int i = 0; i < 2; ++i) {
@@ -122,29 +121,36 @@ void OxilCommandStream::begin(bool retained, id<MTLEvent> wait_ev, std::uint64_t
   if (use_m4_) {
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
-      if (m4_poisoned_) {
-        // Recover from an earlier Metal 4 fault/timeout with fresh allocators, uniform rings,
-        // shared event, and feedback handler so a hung CB can never taint future commits!
-        ensure_m4_resources();
-        if (!use_m4_) {
-          throw std::runtime_error("oxil-metal: Metal 4 stream recovery allocation failed");
+      if (ctx.m4_poisoned()) {
+        // Process poisoned by a confirmed GPU wait timeout: demote this stream to Metal 3 for
+        // good and hand its Metal 4 handles to the quarantine (no allocator reset, no release).
+        retire_m4_resources();
+        use_m4_ = false;
+      } else {
+        if (m4_poisoned_) {
+          // Stream-local fault recovery (MTL4CommitFeedback error): fresh handles only; the old
+          // handles are quarantined by `ensure_m4_resources()` (never released or reset).
+          ensure_m4_resources();
+          if (!use_m4_) {
+            throw std::runtime_error("oxil-metal: Metal 4 stream recovery allocation failed");
+          }
+          gpu_queue_note_recovery();
         }
-        gpu_queue_note_recovery();
+        ring_slot_ ^= 1u;
+        uniform_cursor_ = 0;
+        [alloc_m4_[ring_slot_] reset];
+        [cb_m4_ beginCommandBufferWithAllocator:alloc_m4_[ring_slot_]];
+        cb_open_ = true;
+        if (attach_weights_) ctx.attach_weight_residency_cb_m4(cb_m4_);
+        enc_m4_ = [cb_m4_ computeCommandEncoder];
+        if (!enc_m4_) {
+          [cb_m4_ endCommandBuffer];
+          cb_open_ = false;
+          throw std::runtime_error("oxil-metal: failed to create MTL4ComputeCommandEncoder");
+        }
+        [enc_m4_ setArgumentTable:arg_table_];
+        return;
       }
-      ring_slot_ ^= 1u;
-      uniform_cursor_ = 0;
-      [alloc_m4_[ring_slot_] reset];
-      [cb_m4_ beginCommandBufferWithAllocator:alloc_m4_[ring_slot_]];
-      cb_open_ = true;
-      if (attach_weights_) ctx.attach_weight_residency_cb_m4(cb_m4_);
-      enc_m4_ = [cb_m4_ computeCommandEncoder];
-      if (!enc_m4_) {
-        [cb_m4_ endCommandBuffer];
-        cb_open_ = false;
-        throw std::runtime_error("oxil-metal: failed to create MTL4ComputeCommandEncoder");
-      }
-      [enc_m4_ setArgumentTable:arg_table_];
-      return;
     }
 #endif
   }
@@ -332,6 +338,12 @@ void OxilCommandStream::commit() {
 #if OXIL_HAS_METAL4_SDK
     if (@available(macOS 26.0, *)) {
       if (!cb_open_ && !enc_m4_) return;
+      if (m4_poisoned_ || OxilContext::instance().m4_poisoned()) {
+        // Never enqueue new work behind a stalled submission on the poisoned queue.
+        if (enc_m4_) { [enc_m4_ endEncoding]; enc_m4_ = nil; }
+        if (cb_open_) { [cb_m4_ endCommandBuffer]; cb_open_ = false; }
+        throw std::runtime_error("oxil-metal: Metal 4 queue poisoned; refusing commit");
+      }
       if (enc_m4_) {
         [enc_m4_ endEncoding];
         enc_m4_ = nil;
@@ -436,56 +448,6 @@ void OxilCommandStream::wait_for(const OxilCommandStream& prev) {
   }
 }
 
-void OxilCommandStream::wait_and_check_committed() {
-  if (!committed_pending_) return;
-  const std::uint64_t t0_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-  if (use_m4_) {
-#if OXIL_HAS_METAL4_SDK
-    if (@available(macOS 26.0, *)) {
-      const std::uint64_t target = event_val_;
-      const int max_secs = m4_wait_secs();
-      const M4WaitOutcome outcome = wait_m4_event_tracked(
-          event_m4_, target, max_secs, fb_m4_ ? &fb_m4_->fail_gen : nullptr);
-      const bool done = (outcome == M4WaitOutcome::Signaled);
-      const bool failed = (outcome == M4WaitOutcome::Failed);
-      committed_pending_ = false;
-      gpu_queue_note_commit_retired();
-      if (fb_m4_) {
-        const double gm = fb_m4_->gpu_ms.load(std::memory_order_acquire);
-        if (gm > 0.0) last_gpu_ms_ = gm;
-      }
-      if (failed || (fb_m4_ && fb_m4_->fail_gen.load(std::memory_order_acquire) >= target)) {
-        std::string msg;
-        { std::lock_guard<std::mutex> lk(fb_m4_->mu); msg = fb_m4_->err_msg; }
-        m4_poisoned_ = true;
-        throw std::runtime_error("oxil-metal Metal 4 command buffer failed: " + msg);
-      }
-      if (!done) {
-        m4_poisoned_ = true;
-        throw std::runtime_error("oxil-metal: Metal 4 GPU wait timed out after " + std::to_string(max_secs) + "s");
-      }
-      OxilPerfCounters::instance().record_cb(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0_ns, 0.0);
-      return;
-    }
-#endif
-  }
-  if (cb_m3_) {
-    [cb_m3_ waitUntilCompleted];
-    const CFTimeInterval gs = cb_m3_.GPUStartTime, ge = cb_m3_.GPUEndTime;
-    last_gpu_ms_ = (ge > gs) ? ((ge - gs) * 1000.0) : 0.0;
-    const MTLCommandBufferStatus st = cb_m3_.status;
-    std::string msg;
-    if (st == MTLCommandBufferStatusError) {
-      msg = cb_m3_.error.localizedDescription.UTF8String ? cb_m3_.error.localizedDescription.UTF8String : "unknown Metal GPU error";
-    }
-    cb_m3_ = nil; committed_pending_ = false;
-    OxilPerfCounters::instance().record_cb(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0_ns, last_gpu_ms_);
-    if (st == MTLCommandBufferStatusError) throw std::runtime_error("oxil-metal command buffer failed: " + msg);
-  } else {
-    committed_pending_ = false;
-  }
-}
-
 void OxilCommandStream::commit_and_wait() {
   commit();
   wait_and_check_committed();
@@ -511,7 +473,10 @@ void OxilCommandStream::abort() noexcept {
       if (cb_open_ && cb_m4_) {
         [cb_m4_ endCommandBuffer];
       }
-      if (committed_pending_ && event_m4_) {
+      // Lifetime law: a poisoned stream never waits again (no 5 s `abort()` bubble on a dead
+      // queue); its handles are quarantined by `begin()` / the destructor.
+      if (committed_pending_ && event_m4_ && !m4_poisoned_ &&
+          !OxilContext::instance().m4_poisoned()) {
         if (![event_m4_ waitUntilSignaledValue:event_val_ timeoutMS:5000]) {
           m4_poisoned_ = true;
         }
@@ -633,6 +598,8 @@ void OxilTransientResidency::attach(
 void OxilTransientResidency::clear() {
 #if OXIL_HAS_METAL32_SDK
   if (@available(macOS 15.0, *)) {
+    // Quarantine law: leave transient allocations quarantined while Metal 4 is poisoned.
+    if (OxilContext::instance().m4_poisoned()) return;
     if (stable_res_) {
       if (stable_res_requested_) {
         [stable_res_ endResidency];
@@ -774,6 +741,8 @@ void OxilBatchResidency::attach(
 void OxilBatchResidency::clear() {
 #if OXIL_HAS_METAL32_SDK
   if (@available(macOS 15.0, *)) {
+    // Quarantine law: leave batch residency sets quarantined while Metal 4 is poisoned.
+    if (OxilContext::instance().m4_poisoned()) return;
     auto clear_one = [](id<MTLResidencySet> s, auto& sig) {
       if (s) { [s removeAllAllocations]; [s commit]; }
       sig.clear();

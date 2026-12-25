@@ -778,9 +778,11 @@ pub(crate) fn get_slot_mut(
 
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn metal_err(e: oxil_metal::MetalError) -> ModelError {
+    if let oxil_metal::MetalError::GpuWaitTimeout { secs } = e {
+        return ModelError::GpuStall { secs };
+    }
     ModelError::UnsupportedFormat(e.to_string())
 }
-
 #[cfg(test)]
 mod tests {
     use super::default_m5_hot_pool_bytes;
