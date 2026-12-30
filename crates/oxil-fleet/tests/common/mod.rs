@@ -174,6 +174,29 @@ pub fn send_health_request(
     port: u16,
     keep_alive: bool,
 ) -> Result<TcpStream, Box<dyn std::error::Error>> {
+    // The cold-CI lesson (PR #113 check run 52818559474): on a cold runner
+    // the first python spawn can hold the proxied connection past any single
+    // read timeout, so a one-shot read surfaces as an empty response and the
+    // test reports a false failure. Retry the whole request until the
+    // deadline; only an empty-after-deadline is fatal.
+    let overall_deadline = Instant::now() + Duration::from_secs(60);
+    let mut last_error = String::new();
+    while Instant::now() < overall_deadline {
+        match send_health_request_once(port, keep_alive) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                last_error = error.to_string();
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    Err(std::io::Error::other(format!("health request never returned 200: {last_error}")).into())
+}
+
+fn send_health_request_once(
+    port: u16,
+    keep_alive: bool,
+) -> Result<TcpStream, Box<dyn std::error::Error>> {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let connect_deadline = Instant::now() + Duration::from_secs(10);
     let mut stream = loop {
