@@ -18,10 +18,11 @@ prints the seat plan without binding ports or spawning children.
 
 ## Config Schema
 
-The schema is strict: missing required fields, unknown fields, duplicate
-aliases, duplicate ports, and invalid values are rejected at load time.
-Fields outside this schema (for example operator status metadata) are not
-accepted.
+The schema is strict: missing required fields, unknown fields, duplicate seat
+ids, duplicate aliases, duplicate ports, and invalid values are rejected at
+load time. A set of pinned seats whose combined `mem_gb` exceeds the ceiling
+is also rejected at load time. Fields outside this schema (for example
+operator status metadata) are not accepted.
 
 Top level:
 
@@ -101,18 +102,26 @@ Example:
 ### Crate boundary
 
 The supervisor lives in a new `crates/oxil-fleet` library. `crates/oxil-cli`
-only adds the `oxil fleet` subcommand, binary discovery, and `libmlx`
-environment wiring. Existing engine and server crates are untouched.
+adds the `oxil fleet` subcommand, binary discovery, and `libmlx` environment
+wiring, and splits the existing CLI argument and dispatch code into
+`args.rs`, `args_actions.rs`, and `dispatch.rs` so the new subcommand fits.
+Existing engine and server crates are untouched.
 
 ### Public port and child port
 
-Each seat keeps its declared public port. At startup the supervisor binds
-every public port and spawns no children. On the first connection to a
-port, the supervisor wakes the seat: it reserves a free loopback port,
-spawns `oxil-server` on that internal port, waits for `/health`, optionally
-runs warmup, and then forwards the original connection. Subsequent
-connections reuse the running child. The proxy is a raw TCP byte proxy, so
-OpenAI and Anthropic streaming responses pass through unchanged.
+Each seat keeps its declared public port. The bind host comes from the
+common `--host` option (or `OXIL_HOST` / saved config; default `127.0.0.1`),
+so `oxil --host 0.0.0.0 fleet seats.json` exposes the public listeners on
+that interface while children always bind loopback. At startup the supervisor
+binds every public port and spawns no children. A seat whose public port is
+already in use is skipped with an error line naming the seat, and the
+remaining seats still start; startup fails only when no seat port can be
+bound. On the first connection to a port, the supervisor wakes the seat: it
+reserves a free loopback port, spawns `oxil-server` on that internal port,
+waits for `/health`, optionally runs warmup, and then forwards the original
+connection. Subsequent connections reuse the running child. The proxy is a
+raw TCP byte proxy, so OpenAI and Anthropic streaming responses pass through
+unchanged.
 
 ### Wake on demand and health pass-through
 
@@ -127,10 +136,15 @@ returns HTTP 503 with the reason; a refused child connection returns 502.
 Every seat with `idle_timeout > 0` gets its own background reaper thread,
 not a global thread. The reaper polls at `idle_timeout / 4` seconds clamped
 to `[1, 30]` and stops the child after the seat has been quiet for the full
-timeout with no in-flight connections. Shutdown sends `SIGINT` first (so
-`oxil-server` can flush its SSD cache) and escalates to `SIGKILL` after 10
-seconds. `idle_timeout: 0` marks a seat pinned: it is never reaped and is
-not an eviction candidate.
+timeout with no in-flight HTTP request. Busy counts HTTP requests, not TCP
+connections: an idle HTTP/1.1 keep-alive socket does not pin the seat, and
+the socket is closed when the child is reaped. Response boundaries are
+tracked with `Content-Length`, chunked transfer encoding, or connection
+close. Shutdown sends `SIGINT` first (so `oxil-server` can flush its SSD
+cache) and escalates to `SIGKILL` after 10 seconds. `idle_timeout: 0` marks a
+seat pinned: it is never reaped and is not an eviction candidate. A separate
+watcher thread detects exited children for every seat, including pinned
+seats, and reaps them without waiting for traffic.
 
 ### RAM-cap scheduling
 
@@ -148,6 +162,13 @@ starting, and reaping seats are never evicted. If no sequence of eligible
 evictions makes the wake fit, or `over_cap: queue` is selected, the wake
 waits for budget to free; it fails with HTTP 503 after 120 seconds.
 
+Each child is also launched with `--memory-ceiling-gib <mem_gb>` so its own
+memory guard enforces the same budget the scheduler accounts for, rather
+than auto-detecting a ceiling near whole-machine RAM. When `draft_dir` is
+omitted the child gets `--no-dflash`, so DFlash2 auto-discovery cannot load
+an unbudgeted drafter. The combined `mem_gb` of pinned seats must fit under
+the ceiling, validated at load time.
+
 ### Child arguments and engine flags
 
 For each seat the supervisor runs `oxil-server` with:
@@ -155,11 +176,13 @@ For each seat the supervisor runs `oxil-server` with:
 - `--model-dir <model_dir>`
 - `--host 127.0.0.1` and `--port <internal_port>`
 - `--kv-quant <kv_tier>`
-- `--dflash-dir <draft_dir>` when `draft_dir` is set
+- `--memory-ceiling-gib <mem_gb>`
+- `--dflash-dir <draft_dir>` when `draft_dir` is set, otherwise `--no-dflash`
 - `flags` appended verbatim
 
 Managed flags (`--model-dir`, `--host`, `--port`, `--kv-quant`,
-`--dflash-dir`) are rejected inside `flags` to avoid conflicting argv.
+`--memory-ceiling-gib`, `--dflash-dir`, `--no-dflash`) are rejected inside
+`flags` to avoid conflicting argv.
 
 `ctx` is declared scheduler metadata. `oxil-server` derives its context
 window from the checkpoint and has no override flag, so `ctx` is validated
@@ -171,8 +194,11 @@ is logged and does not prevent the seat from serving.
 
 ### Process lifecycle and logs
 
-Children inherit the supervisor's process group, so Ctrl+C reaches both
-the supervisor and its children. Child stdout and stderr go to
+The supervisor handles `SIGINT` and `SIGTERM`: it marks every seat shutting
+down, sends `SIGINT` to each live child, waits a bounded 10 second grace,
+escalates survivors to `SIGKILL`, joins the listener and reaper threads, and
+exits 0. `SIGKILL` sent to the supervisor cannot be intercepted and may
+leave children running. Child stdout and stderr go to
 `$OXIL_FLEET_LOG_DIR/seat-<id>.log`, or
 `~/.cache/oxil-hypic/fleet/seat-<id>.log` when the environment override is
 unset. `oxil-server` resolves from `OXIL_BIN`, a sibling of the `oxil`
@@ -192,8 +218,15 @@ same helper as other CLI launchers.
 ## Tests
 
 `crates/oxil-fleet/tests` covers the strict config schema (full field set,
-missing required fields, unknown fields, duplicates, invalid values), the
-RAM-cap scheduler arithmetic (under cap, over cap with coldest-idle
-eviction, busy and pinned exclusions, multi-seat eviction, queue policy),
-idle-timeout deadlines and poll intervals, machine-ceiling arithmetic, and
-`oxil-server` argument construction.
+missing required fields, unknown fields, duplicate seat ids, duplicate
+ports/aliases, invalid values, pinned-sum ceiling validation),
+managed-flag rejection, the `oxil-server` argument construction (including
+`--memory-ceiling-gib`, `--dflash-dir`, and `--no-dflash`), the RAM-cap
+scheduler arithmetic (under cap, over cap with coldest-idle eviction, busy
+and pinned exclusions, multi-seat eviction, queue policy), idle-timeout
+deadlines and poll intervals, machine-ceiling arithmetic, and runtime
+integration tests with a fake `oxil-server`: SIGTERM shutdown stops resident
+children, an idle keep-alive socket does not block reaping, spawned argv
+carries the memory ceiling and drafter disable flag, pinned crashed children
+are reaped without traffic, and an occupied public port skips only that
+seat.

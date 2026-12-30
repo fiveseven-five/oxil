@@ -34,6 +34,8 @@ fn builds_managed_flags_and_appends_seat_flags() -> Result<(), Box<dyn std::erro
         "24000",
         "--kv-quant",
         "tq4",
+        "--memory-ceiling-gib",
+        "9",
         "--dflash-dir",
         "/models/qwen3-8b-dflash2",
         "--no-mtp",
@@ -45,7 +47,7 @@ fn builds_managed_flags_and_appends_seat_flags() -> Result<(), Box<dyn std::erro
 }
 
 #[test]
-fn omits_draft_flag_without_a_drafter() -> Result<(), Box<dyn std::error::Error>> {
+fn disables_draft_auto_discovery_without_a_drafter() -> Result<(), Box<dyn std::error::Error>> {
     let raw = SEATS
         .replace("\"draft_dir\": \"/models/qwen3-8b-dflash2\",", "")
         .replace("\"flags\": [\"--no-mtp\", \"--vision\", \"off\"],", "");
@@ -53,6 +55,8 @@ fn omits_draft_flag_without_a_drafter() -> Result<(), Box<dyn std::error::Error>
     let seat = cfg.seats.get("exec").ok_or("missing exec seat")?;
     let args = build_server_args(seat, 24001);
     assert!(!args.iter().any(|a| a == "--dflash-dir"));
+    assert!(args.iter().any(|a| a == "--no-dflash"));
     assert!(args.windows(2).any(|w| w == ["--port", "24001"]));
+    assert!(args.windows(2).any(|w| w == ["--memory-ceiling-gib", "9"]));
     Ok(())
 }

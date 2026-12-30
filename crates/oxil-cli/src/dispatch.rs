@@ -96,7 +96,7 @@ pub(crate) fn dispatch(cfg: &ServerConfig, command: Commands) -> Result<(), Stri
         Commands::Voice { action } => voice::dispatch(cfg, action),
         Commands::Stats { limit } => stats::cmd_stats(cfg, limit),
         Commands::Serve { extra } => server::cmd_serve(cfg, &extra),
-        Commands::Fleet { config, dry_run } => fleet::cmd_fleet(&config, dry_run),
+        Commands::Fleet { config, dry_run } => fleet::cmd_fleet(&config, dry_run, &cfg.host),
         Commands::Doctor => doctor::cmd_doctor(cfg),
         Commands::Setup {
             choice,

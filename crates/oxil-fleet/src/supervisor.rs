@@ -1,18 +1,15 @@
 //! Fleet supervisor state, wake decisions, and seat spawning.
 
 use std::process::Child;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::config::{OverCapPolicy, SeatConfig};
 use crate::error::FleetError;
-use crate::process::{
-    RunOptions, log_dir, reserve_internal_port, spawn_child, stop_child, wait_healthy,
-};
+use crate::process::{RunOptions, log_dir, spawn_seat, stop_child};
 use crate::scheduler::{SeatUsage, WakeDecision, decide_wake};
 
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 const QUEUE_TIMEOUT: Duration = Duration::from_secs(120);
 const WAIT_TICK: Duration = Duration::from_millis(500);
 
@@ -24,11 +21,19 @@ pub(crate) enum Phase {
     Reaping,
 }
 
+/// A healthy child target plus the seat generation that owns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SeatTarget {
+    pub(crate) port: u16,
+    pub(crate) generation: u64,
+}
+
 pub(crate) struct SeatRuntime {
     pub(crate) phase: Phase,
     pub(crate) child: Option<Child>,
     pub(crate) internal_port: Option<u16>,
     pub(crate) busy: u32,
+    pub(crate) generation: u64,
     attempt: u64,
     last_error: Option<String>,
 }
@@ -40,6 +45,7 @@ impl SeatRuntime {
             child: None,
             internal_port: None,
             busy: 0,
+            generation: 0,
             attempt: 0,
             last_error: None,
         }
@@ -58,10 +64,11 @@ pub(crate) struct Supervisor {
     pub(crate) over_cap: OverCapPolicy,
     pub(crate) options: RunOptions,
     pub(crate) log_dir: std::path::PathBuf,
-    seat_cv: Vec<Condvar>,
+    pub(crate) seat_cv: Vec<Condvar>,
     pub(crate) last_active: Vec<AtomicU64>,
     pub(crate) state: Mutex<FleetState>,
-    capacity: Condvar,
+    pub(crate) capacity: Condvar,
+    pub(crate) shutdown: AtomicBool,
 }
 
 impl Supervisor {
@@ -90,6 +97,7 @@ impl Supervisor {
                 seats: (0..count).map(|_| SeatRuntime::sleeping()).collect(),
             }),
             capacity: Condvar::new(),
+            shutdown: AtomicBool::new(false),
         });
         Ok(supervisor)
     }
@@ -114,18 +122,6 @@ impl Supervisor {
     pub(crate) fn touch(&self, index: usize) {
         if let Some(value) = self.last_active.get(index) {
             value.store(now_secs(), Ordering::Relaxed);
-        }
-    }
-
-    /// Releases one in-flight connection count.
-    pub(crate) fn mark_idle(&self, index: usize) {
-        let now = now_secs();
-        if let Some(value) = self.last_active.get(index) {
-            value.store(now, Ordering::Relaxed);
-        }
-        let mut state = self.lock_state();
-        if let Some(seat) = state.seats.get_mut(index) {
-            seat.busy = seat.busy.saturating_sub(1);
         }
     }
 
@@ -159,16 +155,16 @@ impl Supervisor {
         usages
     }
 
-    /// Ensures a seat is running, applying RAM-cap scheduling and wake-up.
-    ///
-    /// On success the caller owns one busy count for the returned seat and
-    /// must call `mark_idle` when the proxied connection ends.
-    pub(crate) fn ensure_running(&self, index: usize) -> Result<u16, FleetError> {
+    /// Ensures a seat is running; callers pair `begin_request`/`end_request`.
+    pub(crate) fn ensure_running(&self, index: usize) -> Result<SeatTarget, FleetError> {
         let started = Instant::now();
         let mut waited_attempt: Option<u64> = None;
         let mut state = self.lock_state();
         let mut victims_to_stop: Vec<(usize, Option<Child>)> = Vec::new();
         loop {
+            if self.is_shutting_down() {
+                return Err(FleetError::Message("fleet is shutting down".to_owned()));
+            }
             let Some(seat) = state.seats.get(index) else {
                 return Err(FleetError::Message("seat index out of range".to_owned()));
             };
@@ -182,16 +178,19 @@ impl Supervisor {
                         None => true,
                     };
                     if !dead
-                        && let Some(runtime) = state.seats.get_mut(index)
+                        && let Some(runtime) = state.seats.get(index)
                         && let Some(port) = runtime.internal_port
                     {
-                        runtime.busy = runtime.busy.saturating_add(1);
-                        return Ok(port);
+                        return Ok(SeatTarget {
+                            port,
+                            generation: runtime.generation,
+                        });
                     }
                     if let Some(runtime) = state.seats.get_mut(index) {
                         runtime.phase = Phase::Sleeping;
                         runtime.child = None;
                         runtime.internal_port = None;
+                        runtime.generation = runtime.generation.wrapping_add(1);
                         runtime.busy = 0;
                     }
                     continue;
@@ -244,6 +243,8 @@ impl Supervisor {
                         {
                             runtime.phase = Phase::Reaping;
                             runtime.internal_port = None;
+                            runtime.generation = runtime.generation.wrapping_add(1);
+                            runtime.busy = 0;
                             let child = runtime.child.take();
                             victims_to_stop.push((victim_index, child));
                         }
@@ -291,21 +292,30 @@ impl Supervisor {
         let Some(seat_cfg) = self.seat_cfgs.get(index).cloned() else {
             return Err(FleetError::Message("seat config missing".to_owned()));
         };
-        let result = self.spawn_seat(&seat_id, &seat_cfg);
+        let result = spawn_seat(&seat_id, &seat_cfg, &self.options, &self.log_dir);
         let mut state = self.lock_state();
         match result {
             Ok((child, port)) => {
-                if let Some(runtime) = state.seats.get_mut(index) {
-                    runtime.phase = Phase::Running;
-                    runtime.child = Some(child);
-                    runtime.internal_port = Some(port);
-                    runtime.busy = 1;
-                    runtime.last_error = None;
+                if self.is_shutting_down() {
+                    drop(state);
+                    stop_child(child);
+                    return Err(FleetError::Message("fleet is shutting down".to_owned()));
                 }
+                let Some(runtime) = state.seats.get_mut(index) else {
+                    drop(state);
+                    return Err(FleetError::Message("seat index out of range".to_owned()));
+                };
+                runtime.phase = Phase::Running;
+                runtime.child = Some(child);
+                runtime.internal_port = Some(port);
+                runtime.generation = runtime.generation.wrapping_add(1);
+                runtime.busy = 0;
+                runtime.last_error = None;
+                let generation = runtime.generation;
                 self.touch(index);
                 drop(state);
                 self.notify_seat(index);
-                Ok(port)
+                Ok(SeatTarget { port, generation })
             }
             Err(error) => {
                 if let Some(runtime) = state.seats.get_mut(index) {
@@ -319,21 +329,6 @@ impl Supervisor {
             }
         }
     }
-
-    fn spawn_seat(&self, seat_id: &str, seat: &SeatConfig) -> Result<(Child, u16), FleetError> {
-        let port = reserve_internal_port()?;
-        let mut child = spawn_child(seat_id, seat, port, &self.options, &self.log_dir)?;
-        if let Err(error) = wait_healthy(&mut child, seat_id, port, STARTUP_TIMEOUT) {
-            stop_child(child);
-            return Err(error);
-        }
-        if seat.warm_tokens > 0
-            && let Err(error) = crate::http::warm_up(port, &seat.alias, seat.warm_tokens)
-        {
-            eprintln!("fleet: seat {seat_id} warmup failed: {error}");
-        }
-        Ok((child, port))
-    }
 }
 
 pub(crate) fn now_secs() -> u64 {
@@ -341,3 +336,6 @@ pub(crate) fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
 }
+
+#[cfg(test)]
+mod tests;

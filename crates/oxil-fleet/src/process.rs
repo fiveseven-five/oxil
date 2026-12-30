@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 use crate::config::SeatConfig;
 use crate::error::{FleetError, io_error};
 
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+const STOP_GRACE: Duration = Duration::from_secs(10);
+
 /// Options for running the fleet supervisor.
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -24,7 +27,11 @@ pub struct RunOptions {
 ///
 /// The declared `ctx` is scheduler metadata: `oxil-server` derives its context
 /// window from the checkpoint and has no override flag, so it is validated
-/// and reported but not passed on the command line.
+/// and reported but not passed on the command line. The seat's `mem_gb` is
+/// passed as `--memory-ceiling-gib` so the child's memory guard enforces the
+/// same budget the scheduler accounts for. When `draft_dir` is absent the
+/// child gets `--no-dflash`, disabling DFlash2 auto-discovery so no
+/// unbudgeted drafter is loaded.
 #[must_use]
 pub fn build_server_args(seat: &SeatConfig, port: u16) -> Vec<String> {
     let mut args = vec![
@@ -36,10 +43,14 @@ pub fn build_server_args(seat: &SeatConfig, port: u16) -> Vec<String> {
         port.to_string(),
         "--kv-quant".to_owned(),
         seat.kv_tier.as_arg().to_owned(),
+        "--memory-ceiling-gib".to_owned(),
+        seat.mem_gb.to_string(),
     ];
     if let Some(draft) = &seat.draft_dir {
         args.push("--dflash-dir".to_owned());
         args.push(draft.to_string_lossy().into_owned());
+    } else {
+        args.push("--no-dflash".to_owned());
     }
     args.extend(seat.flags.iter().cloned());
     args
@@ -106,6 +117,27 @@ pub(crate) fn spawn_child(
     })
 }
 
+/// Reserves an internal port, spawns a child, and waits for `/health`.
+pub(crate) fn spawn_seat(
+    seat_id: &str,
+    seat: &SeatConfig,
+    options: &RunOptions,
+    log_dir: &Path,
+) -> Result<(Child, u16), FleetError> {
+    let port = reserve_internal_port()?;
+    let mut child = spawn_child(seat_id, seat, port, options, log_dir)?;
+    if let Err(error) = wait_healthy(&mut child, seat_id, port, STARTUP_TIMEOUT) {
+        stop_child(child);
+        return Err(error);
+    }
+    if seat.warm_tokens > 0
+        && let Err(error) = crate::http::warm_up(port, &seat.alias, seat.warm_tokens)
+    {
+        eprintln!("fleet: seat {seat_id} warmup failed: {error}");
+    }
+    Ok((child, port))
+}
+
 /// Picks a free loopback port for a child process by binding port zero.
 pub(crate) fn reserve_internal_port() -> Result<u16, FleetError> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
@@ -150,28 +182,52 @@ pub(crate) fn wait_healthy(
     }
 }
 
-/// Sends `SIGINT` for a graceful exit, escalates to `SIGKILL` after 10s.
-pub(crate) fn stop_child(mut child: Child) {
-    let pid = child.id().to_string();
-    let _ = Command::new("/bin/kill")
-        .args(["-INT", &pid])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => {}
-            Err(_) => break,
+fn send_sigint(child: &Child) {
+    let Ok(pid) = i32::try_from(child.id()) else {
+        return;
+    };
+    if pid <= 0 {
+        return;
+    }
+    // SAFETY: the owned `Child` handle has not been reaped (`try_wait` saw
+    // `Ok(None)`), so `pid` still names this child and cannot be reused yet.
+    #[allow(unsafe_code)]
+    let _ = unsafe { libc::kill(pid, libc::SIGINT) };
+}
+
+/// Sends `SIGINT` to every live child, waits up to 10s, then `SIGKILL`s survivors.
+pub(crate) fn stop_children(mut children: Vec<Child>) {
+    let mut live = Vec::new();
+    for mut child in children.drain(..) {
+        let alive = matches!(child.try_wait(), Ok(None));
+        if alive {
+            send_sigint(&child);
+            live.push(child);
         }
-        if Instant::now() >= deadline {
+    }
+    let deadline = Instant::now() + STOP_GRACE;
+    loop {
+        let mut remaining = Vec::new();
+        for mut child in live.drain(..) {
+            if let Ok(None) = child.try_wait() {
+                remaining.push(child);
+            }
+        }
+        live = remaining;
+        if live.is_empty() || Instant::now() >= deadline {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    for mut child in live {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Sends `SIGINT` for a graceful exit, escalates to `SIGKILL` after 10s.
+pub(crate) fn stop_child(child: Child) {
+    stop_children(vec![child]);
 }
 
 fn sanitize_id(id: &str) -> String {

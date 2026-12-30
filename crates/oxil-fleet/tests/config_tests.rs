@@ -197,3 +197,64 @@ fn rejects_invalid_values_and_duplicates() {
     let empty_seats = r#"{"seats": {}}"#;
     assert!(FleetConfig::parse(empty_seats).is_err());
 }
+
+#[test]
+fn rejects_duplicate_seat_ids() {
+    let duplicate = r#"{
+      "ceiling_gb": 48,
+      "seats": {
+        "alpha": {
+          "model_dir": "/a", "alias": "alpha", "port": 9000, "ctx": 1024,
+          "kv_tier": "tq4", "idle_timeout": 0, "mem_gb": 2, "engine": "oxil"
+        },
+        "alpha": {
+          "model_dir": "/b", "alias": "alpha-two", "port": 9001, "ctx": 1024,
+          "kv_tier": "tq4", "idle_timeout": 0, "mem_gb": 2, "engine": "oxil"
+        }
+      }
+    }"#;
+    let err = FleetConfig::parse(duplicate).err();
+    assert!(err.is_some());
+    if let Some(e) = err {
+        assert!(
+            e.to_string().contains("duplicate seat id"),
+            "unexpected error: {e}"
+        );
+    }
+}
+
+#[test]
+fn rejects_pinned_sum_over_ceiling() {
+    let pinned_over = r#"{
+      "ceiling_gb": 20,
+      "seats": {
+        "a": {
+          "model_dir": "/a", "alias": "a", "port": 9000, "ctx": 1024,
+          "kv_tier": "tq4", "idle_timeout": 0, "mem_gb": 12, "engine": "oxil"
+        },
+        "b": {
+          "model_dir": "/b", "alias": "b", "port": 9001, "ctx": 1024,
+          "kv_tier": "tq4", "idle_timeout": 0, "mem_gb": 10, "engine": "oxil"
+        }
+      }
+    }"#;
+    let err = FleetConfig::parse(pinned_over).err();
+    assert!(err.is_some());
+    if let Some(e) = err {
+        assert!(
+            e.to_string().contains("pinned seats total"),
+            "unexpected error: {e}"
+        );
+    }
+}
+
+#[test]
+fn rejects_managed_ceiling_and_draft_flags() {
+    let ceiling_flag = FULL.replace(
+        "\"flags\": [\"--no-mtp\"]",
+        "\"flags\": [\"--memory-ceiling-gib\", \"99\"]",
+    );
+    assert!(FleetConfig::parse(&ceiling_flag).is_err());
+    let draft_flag = FULL.replace("\"flags\": [\"--no-mtp\"]", "\"flags\": [\"--no-dflash\"]");
+    assert!(FleetConfig::parse(&draft_flag).is_err());
+}

@@ -6,18 +6,19 @@
 //! wakes a seat on the first connection, reaps it after its idle timeout, and
 //! keeps the sum of resident memory budgets under the machine ceiling.
 
-#![forbid(unsafe_code)]
-
 mod config;
 mod error;
 mod http;
+mod http_frame;
 mod memory;
 mod plan;
 mod process;
 mod proxy;
 mod runtime;
 mod scheduler;
+mod signals;
 mod supervisor;
+mod supervisor_ops;
 
 pub use config::{Engine, FleetConfig, KvTier, OverCapPolicy, SeatConfig};
 pub use error::FleetError;

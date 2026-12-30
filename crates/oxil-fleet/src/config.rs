@@ -118,7 +118,8 @@ pub struct FleetConfig {
     /// Over-cap wake policy.
     #[serde(default)]
     pub over_cap: OverCapPolicy,
-    /// Seat definitions keyed by seat id.
+    /// Seat definitions keyed by seat id. Duplicate ids are rejected.
+    #[serde(deserialize_with = "deserialize_seats")]
     pub seats: BTreeMap<String, SeatConfig>,
 }
 
@@ -126,12 +127,47 @@ fn default_reserve_gb() -> u64 {
     DEFAULT_RESERVE_GB
 }
 
-const MANAGED_FLAGS: [&str; 5] = [
+/// Deserializes the seat map while rejecting duplicate seat ids.
+fn deserialize_seats<'de, D>(deserializer: D) -> Result<BTreeMap<String, SeatConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct SeatsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for SeatsVisitor {
+        type Value = BTreeMap<String, SeatConfig>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of seat id to seat config")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut seats = BTreeMap::new();
+            while let Some(id) = access.next_key::<String>()? {
+                let seat: SeatConfig = access.next_value()?;
+                if seats.contains_key(&id) {
+                    return Err(serde::de::Error::custom(format!("duplicate seat id {id}")));
+                }
+                seats.insert(id, seat);
+            }
+            Ok(seats)
+        }
+    }
+
+    deserializer.deserialize_map(SeatsVisitor)
+}
+
+const MANAGED_FLAGS: [&str; 7] = [
     "--model-dir",
     "--host",
     "--port",
     "--kv-quant",
+    "--memory-ceiling-gib",
     "--dflash-dir",
+    "--no-dflash",
 ];
 
 impl FleetConfig {
@@ -182,6 +218,7 @@ impl FleetConfig {
 
     /// Validates that every seat's memory budget fits under a resolved ceiling.
     pub fn validate_with_ceiling(&self, ceiling_gb: u64) -> Result<(), FleetError> {
+        let mut pinned_gb = 0u64;
         for (id, seat) in &self.seats {
             if seat.mem_gb > ceiling_gb {
                 return Err(config_error(format!(
@@ -189,6 +226,14 @@ impl FleetConfig {
                     seat.mem_gb
                 )));
             }
+            if seat.idle_timeout == 0 {
+                pinned_gb = pinned_gb.saturating_add(seat.mem_gb);
+            }
+        }
+        if pinned_gb > ceiling_gb {
+            return Err(config_error(format!(
+                "pinned seats total {pinned_gb} GiB, exceeding the {ceiling_gb} GiB ceiling"
+            )));
         }
         Ok(())
     }
